@@ -1,0 +1,1298 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PDF Diff Viewer</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      background: var(--background);
+      color: var(--foreground);
+      font-size: 13px;
+      -webkit-font-smoothing: antialiased;
+    }
+    #app {
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+      min-width: 0;
+      overflow: hidden;
+    }
+    .toolbar {
+      flex: 0 0 auto;
+      background: var(--card);
+      border-bottom: 1px solid var(--border);
+      padding: 6px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      z-index: 30;
+    }
+    .toolbar-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      min-width: 0;
+    }
+    .doc-titles {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+      font-size: 12px;
+      overflow: hidden;
+    }
+    .doc-name {
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      max-width: 180px;
+    }
+    .muted { color: var(--muted-foreground); }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-variant-numeric: tabular-nums; }
+    .stats-group, .btn-row {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-wrap: wrap;
+      font-size: 12px;
+    }
+    .pill {
+      padding: 2px 6px;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+      background: var(--background);
+      font-size: 12px;
+      white-space: nowrap;
+    }
+    button {
+      font: inherit;
+      font-size: 12px;
+      color: var(--foreground);
+      background: var(--background);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 3px 7px;
+      cursor: pointer;
+      white-space: nowrap;
+      line-height: 1.35;
+    }
+    button:hover:not(:disabled) {
+      background: var(--sidebar);
+    }
+    button:disabled {
+      opacity: 0.4;
+      cursor: default;
+    }
+    button.active {
+      background: var(--primary);
+      color: var(--primary-foreground);
+      border-color: var(--primary);
+      font-weight: 500;
+    }
+    .seg-group {
+      display: inline-flex;
+      align-items: center;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      overflow: hidden;
+      background: var(--background);
+    }
+    .seg-group button {
+      border: none;
+      border-radius: 0;
+      padding: 3px 7px;
+    }
+    .seg-sep {
+      border-left: 1px solid var(--border) !important;
+    }
+    .seg-label {
+      padding: 2px 7px;
+      font-size: 12px;
+      color: var(--muted-foreground);
+      border-left: 1px solid var(--border);
+      border-right: 1px solid var(--border);
+      cursor: pointer;
+      user-select: none;
+    }
+    .chk-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 3px 7px;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      background: var(--background);
+      font-size: 12px;
+      cursor: pointer;
+      user-select: none;
+    }
+    .subbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding-top: 4px;
+      border-top: 1px solid var(--card-border);
+      font-size: 12px;
+      flex-wrap: wrap;
+    }
+    .notice-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 5px 8px;
+      border-radius: 4px;
+      border: 1px solid var(--warning);
+      background: var(--sidebar);
+      font-size: 12px;
+      flex-wrap: wrap;
+    }
+    .hidden { display: none !important; }
+
+    /* Changes Drawer */
+    #changes-drawer {
+      flex: 0 0 auto;
+      max-height: 210px;
+      overflow-y: auto;
+      background: var(--sidebar);
+      border-bottom: 1px solid var(--border);
+      padding: 8px 10px;
+    }
+    .hunk-item {
+      display: block;
+      width: 100%;
+      text-align: left;
+      padding: 6px 8px;
+      margin-top: 5px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      white-space: normal;
+    }
+    .hunk-item.selected {
+      border-color: var(--primary);
+    }
+    .hunk-del {
+      color: var(--error);
+      text-decoration: line-through;
+      opacity: 0.88;
+      word-break: break-word;
+      margin-top: 2px;
+    }
+    .hunk-ins {
+      color: var(--success);
+      word-break: break-word;
+      margin-top: 2px;
+    }
+
+    /* Dual-Pane Side-by-Side Workspace (kept alive in DOM across tab switches) */
+    #split-workspace {
+      flex: 1 1 auto;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+      min-height: 0;
+      min-width: 0;
+      overflow: hidden;
+    }
+    .pdf-pane {
+      overflow: auto;
+      padding: 8px;
+      position: relative;
+      overscroll-behavior: contain;
+      min-width: 0;
+      min-height: 0;
+    }
+    #pane-old {
+      border-right: 1px solid var(--border);
+    }
+    .single-viewport {
+      flex: 1 1 auto;
+      overflow: auto;
+      padding: 10px;
+      position: relative;
+      overscroll-behavior: contain;
+      min-height: 0;
+    }
+
+    .can-pan { cursor: grab; }
+    .panning { cursor: grabbing !important; user-select: none; }
+    .area-select-cursor { cursor: crosshair !important; user-select: none; }
+
+    .zoom-stage {
+      width: 100%;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .single-stage-wrap {
+      max-width: 900px;
+      margin: 0 auto;
+    }
+
+    .page-col {
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .page-hdr {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 4px;
+      font-size: 12px;
+      padding: 0 2px;
+      min-width: 0;
+    }
+    .page-hdr-title {
+      color: var(--muted-foreground);
+      font-weight: 500;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .page-frame {
+      position: relative;
+      width: 100%;
+      background: #ffffff;
+      border: 1px solid var(--border);
+      border-radius: 3px;
+      overflow: hidden;
+      box-shadow: 0 1px 6px rgba(0, 0, 0, 0.12);
+    }
+    .page-frame img {
+      display: block;
+      width: 100%;
+      height: auto;
+      user-select: none;
+      -webkit-user-drag: none;
+    }
+
+    /* Highlight Overlay Boxes */
+    .hl-box {
+      position: absolute;
+      border-radius: 2px;
+      cursor: pointer;
+    }
+    .hl-del {
+      background-color: rgba(239, 68, 68, 0.24);
+      border-bottom: 1.5px solid rgba(239, 68, 68, 0.88);
+    }
+    .hl-ins {
+      background-color: rgba(34, 197, 94, 0.24);
+      border-bottom: 1.5px solid rgba(34, 197, 94, 0.88);
+    }
+    .hl-mod-old {
+      background-color: rgba(239, 68, 68, 0.22);
+      outline: 1.5px solid rgba(239, 68, 68, 0.80);
+    }
+    .hl-mod-new {
+      background-color: rgba(34, 197, 94, 0.22);
+      outline: 1.5px solid rgba(34, 197, 94, 0.80);
+    }
+    .hl-active {
+      z-index: 20;
+      box-shadow: 0 0 0 2.5px var(--primary), 0 2px 10px rgba(0, 0, 0, 0.3);
+    }
+    .hide-highlights .hl-box {
+      display: none;
+    }
+
+    #marquee-rect {
+      position: fixed;
+      z-index: 60;
+      border: 2px dashed var(--primary);
+      background: rgba(56, 189, 248, 0.16);
+      pointer-events: none;
+      border-radius: 3px;
+    }
+  </style>
+</head>
+<body>
+  <div id="app">
+    <header class="toolbar">
+      <div class="toolbar-row">
+        <div class="doc-titles">
+          <span class="doc-name" id="old-label">Old PDF</span>
+          <span class="muted">→</span>
+          <span class="doc-name" id="new-label">New PDF</span>
+        </div>
+        <div class="stats-group mono" id="stats-bar"></div>
+      </div>
+
+      <div class="toolbar-row">
+        <div class="btn-row" role="tablist">
+          <button data-mode="side" class="mode-btn active">Side-by-Side</button>
+          <button data-mode="blink" class="mode-btn" title="Flip Old/New in place (Spacebar)">Blink (A ↔ B)</button>
+          <button data-mode="redline" id="tab-redline" class="mode-btn hidden" title="Compiled latexdiff PDF">LaTeX Redline</button>
+        </div>
+
+        <div class="btn-row">
+          <div class="seg-group" title="Zoom into section: double-click paragraph, Shift+Drag box, pinch-to-zoom, or click Col">
+            <button id="btn-zoom-out" aria-label="Zoom out">−</button>
+            <span id="zoom-readout" class="seg-label mono" title="Click to Fit full page (100%)">100%</span>
+            <button id="btn-zoom-in" aria-label="Zoom in">+</button>
+            <button id="btn-zoom-col" class="seg-sep" title="Zoom both PDFs to 1-column width (210%)">Col</button>
+          </div>
+
+          <button id="btn-area-zoom" title="Drag a box over any paragraph/section to zoom both PDFs to that part (or hold Shift + Drag anytime)">Area</button>
+          <button id="btn-sync" class="active" title="Synchronize zoom & paragraph position across Old and New panes (hold Alt while dragging to nudge one pane freely)">Sync</button>
+
+          <div class="seg-group">
+            <button id="btn-prev" title="Previous change (k)">↑</button>
+            <span id="change-counter" class="seg-label mono" style="cursor:default">0/0</span>
+            <button id="btn-next" title="Next change (j)">↓</button>
+          </div>
+
+          <label class="chk-label">
+            <input type="checkbox" id="chk-highlights" checked />
+            <span>Boxes</span>
+          </label>
+
+          <button id="btn-drawer">Changes</button>
+        </div>
+      </div>
+
+      <div id="blink-bar" class="subbar hidden">
+        <div class="btn-row">
+          <span class="muted">Showing:</span>
+          <button id="btn-blink-old">Old (A)</button>
+          <button id="btn-blink-new">New (B)</button>
+        </div>
+        <span class="muted">Press <kbd class="pill mono">Space</kbd> to flip</span>
+      </div>
+
+      <div id="redline-bar" class="subbar hidden">
+        <span class="muted"><code class="mono">latexdiff</code> redline (red = removed, blue = added)</span>
+        <span id="redline-path" class="mono muted" style="overflow:hidden;text-overflow:ellipsis;max-width:260px;"></span>
+      </div>
+
+      <div id="notice-bar" class="notice-bar hidden">
+        <span id="notice-text" style="color:var(--warning);font-weight:500;"></span>
+        <div class="btn-row">
+          <button id="btn-notice-switch" class="hidden"></button>
+          <button id="btn-notice-close" title="Dismiss notice">×</button>
+        </div>
+      </div>
+    </header>
+
+    <section id="changes-drawer" class="hidden">
+      <div class="toolbar-row" style="padding-bottom:6px;border-bottom:1px solid var(--card-border);">
+        <span style="font-weight:600;font-size:12px;">Text Changes (click to jump & align both panes)</span>
+        <div class="btn-row">
+          <button data-filter="all" class="flt-btn active">All</button>
+          <button data-filter="added" class="flt-btn">Added</button>
+          <button data-filter="removed" class="flt-btn">Removed</button>
+          <button data-filter="modified" class="flt-btn">Modified</button>
+        </div>
+      </div>
+      <div id="changes-list"></div>
+    </section>
+
+    <!-- 1. Pre-rendered Side-by-Side Dual Panes (never destroyed on tab switch) -->
+    <main id="split-workspace">
+      <div id="pane-old" class="pdf-pane" data-side="old">
+        <div id="stage-old" class="zoom-stage">
+          <!--__OLD_STAGE_HTML__-->
+        </div>
+      </div>
+      <div id="pane-new" class="pdf-pane" data-side="new">
+        <div id="stage-new" class="zoom-stage">
+          <!--__NEW_STAGE_HTML__-->
+        </div>
+      </div>
+    </main>
+
+    <!-- 2. Blink Viewport (lazily cloned once from pre-rendered DOM; flipped via CSS class) -->
+    <main id="blink-viewport" class="single-viewport hidden" data-side="blink">
+      <div class="single-stage-wrap">
+        <div id="stage-blink-old" class="zoom-stage hidden"></div>
+        <div id="stage-blink-new" class="zoom-stage"></div>
+      </div>
+    </main>
+
+    <!-- 3. Pre-rendered LaTeX Redline Viewport (never destroyed on tab switch) -->
+    <main id="redline-viewport" class="single-viewport hidden" data-side="redline">
+      <div class="single-stage-wrap">
+        <div id="stage-redline" class="zoom-stage">
+          <!--__REDLINE_STAGE_HTML__-->
+        </div>
+      </div>
+    </main>
+
+    <div id="marquee-rect" class="hidden"></div>
+  </div>
+
+  <script>
+    const DIFF_DATA = /*__PDF_DIFF_DATA__*/ null;
+
+    (function init() {
+      const splitWorkspace = document.getElementById('split-workspace');
+      const paneOld = document.getElementById('pane-old');
+      const paneNew = document.getElementById('pane-new');
+      const stageOld = document.getElementById('stage-old');
+      const stageNew = document.getElementById('stage-new');
+      const blinkViewport = document.getElementById('blink-viewport');
+      const stageBlinkOld = document.getElementById('stage-blink-old');
+      const stageBlinkNew = document.getElementById('stage-blink-new');
+      const redlineViewport = document.getElementById('redline-viewport');
+      const stageRedline = document.getElementById('stage-redline');
+      const marqueeEl = document.getElementById('marquee-rect');
+
+      if (!DIFF_DATA) {
+        stageOld.innerHTML = '<div class="muted" style="padding:16px;">No PDF diff payload loaded.</div>';
+        return;
+      }
+
+      const ZOOM_MIN = 60;
+      const ZOOM_MAX = 400;
+      const ANCHORS = DIFF_DATA.anchors || [];
+      const hasRedline = Boolean(DIFF_DATA.meta.has_redline);
+      const STORAGE_KEY = `agy_pdf_diff_v2_${DIFF_DATA.meta.doc_id || 'default'}`;
+
+      const state = {
+        mode: (DIFF_DATA.meta.default_mode === 'redline' && hasRedline) ? 'redline' : 'side',
+        blinkSide: 'new',
+        activeHunkIdx: -1,
+        showBoxes: true,
+        zoom: 100,
+        syncEnabled: true,
+        areaSelectMode: false,
+        drawerOpen: false,
+        hunkFilter: 'all',
+        noticeDismissed: false
+      };
+
+      let blinkInitialized = false;
+      function ensureBlinkCloned() {
+        if (blinkInitialized) return;
+        blinkInitialized = true;
+        const cloneClean = (srcStage, labelPrefix) => {
+          const frag = srcStage.cloneNode(true);
+          frag.removeAttribute('id');
+          frag.querySelectorAll('[id]').forEach((el) => el.removeAttribute('id'));
+          frag.querySelectorAll('.page-hdr-title').forEach((el) => {
+            el.textContent = el.textContent.replace(/^(Old|New)/, labelPrefix);
+          });
+          return Array.from(frag.childNodes);
+        };
+        stageBlinkOld.append(...cloneClean(stageOld, 'Old (A)'));
+        stageBlinkNew.append(...cloneClean(stageNew, 'New (B)'));
+      }
+
+      /* ---------- Persistent View Storage (Survives Side-Pane Tab Remounts) ---------- */
+
+      function readStorageRaw() {
+        try {
+          const s = sessionStorage.getItem(STORAGE_KEY) || localStorage.getItem(STORAGE_KEY);
+          if (s) return JSON.parse(s);
+        } catch (_) {}
+        try {
+          if (window.name && window.name.startsWith(STORAGE_KEY + ':')) {
+            return JSON.parse(window.name.slice(STORAGE_KEY.length + 1));
+          }
+        } catch (_) {}
+        return null;
+      }
+
+      function writeStorageRaw(obj) {
+        const serialized = JSON.stringify(obj);
+        try { sessionStorage.setItem(STORAGE_KEY, serialized); } catch (_) {}
+        try { localStorage.setItem(STORAGE_KEY, serialized); } catch (_) {}
+        try { window.name = STORAGE_KEY + ':' + serialized; } catch (_) {}
+      }
+
+      let persistTimer = null;
+      function captureCurrentFocalPoints() {
+        const snap = {};
+        if (!splitWorkspace.classList.contains('hidden')) {
+          snap.oldPt = readPaneCenterDocPoint(paneOld);
+          snap.newPt = readPaneCenterDocPoint(paneNew);
+        } else if (!blinkViewport.classList.contains('hidden')) {
+          snap.blinkPt = readPaneCenterDocPoint(blinkViewport);
+        } else if (!redlineViewport.classList.contains('hidden')) {
+          snap.redlinePt = readPaneCenterDocPoint(redlineViewport);
+        }
+        return snap;
+      }
+
+      function persistViewNow() {
+        writeStorageRaw({
+          mode: state.mode,
+          blinkSide: state.blinkSide,
+          activeHunkIdx: state.activeHunkIdx,
+          showBoxes: state.showBoxes,
+          zoom: state.zoom,
+          syncEnabled: state.syncEnabled,
+          drawerOpen: state.drawerOpen,
+          hunkFilter: state.hunkFilter,
+          noticeDismissed: state.noticeDismissed,
+          ...captureCurrentFocalPoints()
+        });
+      }
+
+      function schedulePersist() {
+        clearTimeout(persistTimer);
+        persistTimer = setTimeout(persistViewNow, 120);
+      }
+
+      // Header metadata
+      const oldLabelEl = document.getElementById('old-label');
+      const newLabelEl = document.getElementById('new-label');
+      oldLabelEl.textContent = DIFF_DATA.meta.old_label || 'Old PDF';
+      oldLabelEl.title = DIFF_DATA.meta.old_path || '';
+      newLabelEl.textContent = DIFF_DATA.meta.new_label || 'New PDF';
+      newLabelEl.title = DIFF_DATA.meta.new_path || '';
+
+      const st = DIFF_DATA.stats;
+      document.getElementById('stats-bar').innerHTML = [
+        `<span class="pill" style="color:var(--success)">+${st.added_words}</span>`,
+        `<span class="pill" style="color:var(--error)">-${st.removed_words}</span>`,
+        `<span class="pill muted">${st.hunk_count} hunks · ${st.old_pages}→${st.new_pages}p</span>`
+      ].join('');
+
+      if (hasRedline) {
+        document.getElementById('tab-redline').classList.remove('hidden');
+        if (DIFF_DATA.meta.redline_pdf_path) {
+          const rp = document.getElementById('redline-path');
+          rp.textContent = DIFF_DATA.meta.redline_pdf_path;
+          rp.title = DIFF_DATA.meta.redline_pdf_path;
+        }
+      }
+
+      const noticeBar = document.getElementById('notice-bar');
+      const noticeText = document.getElementById('notice-text');
+      const noticeSwitchBtn = document.getElementById('btn-notice-switch');
+      document.getElementById('btn-notice-close').addEventListener('click', () => {
+        state.noticeDismissed = true;
+        noticeBar.classList.add('hidden');
+        schedulePersist();
+      });
+      noticeSwitchBtn.addEventListener('click', () => {
+        switchModePreservingPosition(state.mode === 'redline' ? 'side' : 'redline');
+      });
+
+      function esc(s) {
+        return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+      }
+
+      function clamp(v, lo, hi) {
+        return Math.max(lo, Math.min(hi, v));
+      }
+
+      /* ---------- Bijective Monotonic Per-(Page, Column) Sync Engine ---------- */
+
+      // Pre-build strictly increasing piecewise-linear (oldY <-> newY) curves per (page, colHalf)
+      // so Old->New and New->Old are exact mathematical inverses and can NEVER jump!
+      const curveCache = new Map();
+      function getMonotonicColCurve(page, isLeftCol) {
+        const key = `${page}:${isLeftCol ? 'L' : 'R'}`;
+        if (curveCache.has(key)) return curveCache.get(key);
+
+        const raw = [];
+        for (let i = 0; i < ANCHORS.length; i++) {
+          const a = ANCHORS[i];
+          // Only keep anchors on the same page & same column half on both PDFs
+          if (a[0] !== page || a[3] !== page) continue;
+          const oldLeft = a[1] <= 50;
+          const newLeft = a[4] <= 50;
+          if (oldLeft !== isLeftCol || newLeft !== isLeftCol) continue;
+          raw.push([a[2], a[5]]);
+        }
+        raw.sort((p, q) => p[0] - q[0] || p[1] - q[1]);
+
+        const knots = [[0, 0]];
+        for (let i = 0; i < raw.length; i++) {
+          const oy = raw[i][0];
+          const ny = raw[i][1];
+          const prev = knots[knots.length - 1];
+          if (oy >= prev[0] + 1.5 && ny >= prev[1] + 1.5 && oy <= 98.5 && ny <= 98.5) {
+            knots.push([oy, ny]);
+          }
+        }
+        knots.push([100, 100]);
+        curveCache.set(key, knots);
+        return knots;
+      }
+
+      function mapBijectiveY(fromSide, page, xPct, yPct) {
+        const maxOtherPages = fromSide === 'old' ? DIFF_DATA.stats.new_pages : DIFF_DATA.stats.old_pages;
+        if (page > maxOtherPages) {
+          return { page: Math.max(1, maxOtherPages), yPct };
+        }
+        const knots = getMonotonicColCurve(page, xPct <= 50);
+        const srcIdx = fromSide === 'old' ? 0 : 1;
+        const dstIdx = fromSide === 'old' ? 1 : 0;
+        const y = clamp(yPct, 0, 100);
+
+        for (let i = 1; i < knots.length; i++) {
+          const k0 = knots[i - 1];
+          const k1 = knots[i];
+          if (y <= k1[srcIdx] || i === knots.length - 1) {
+            const span = Math.max(0.001, k1[srcIdx] - k0[srcIdx]);
+            const t = clamp((y - k0[srcIdx]) / span, 0, 1);
+            return {
+              page,
+              yPct: k0[dstIdx] + t * (k1[dstIdx] - k0[dstIdx])
+            };
+          }
+        }
+        return { page, yPct: y };
+      }
+
+      function getVisibleFrames(pane) {
+        if (pane === blinkViewport) {
+          const activeBlinkStage = state.blinkSide === 'old' ? stageBlinkOld : stageBlinkNew;
+          return activeBlinkStage.querySelectorAll('.page-frame');
+        }
+        return pane.querySelectorAll('.page-frame');
+      }
+
+      function findFrameByPage(pane, page) {
+        const frames = getVisibleFrames(pane);
+        if (!frames.length) return null;
+        for (let i = 0; i < frames.length; i++) {
+          if (parseInt(frames[i].dataset.page, 10) === page) return frames[i];
+        }
+        return frames[Math.min(frames.length - 1, Math.max(0, page - 1))];
+      }
+
+      function readDocPointAtClient(pane, clientX, clientY) {
+        const frames = getVisibleFrames(pane);
+        if (!frames.length) return null;
+
+        let chosen = frames[0];
+        let minVertDist = Infinity;
+        for (let i = 0; i < frames.length; i++) {
+          const r = frames[i].getBoundingClientRect();
+          if (r.height === 0) continue;
+          const d = clientY < r.top ? (r.top - clientY) : (clientY > r.bottom ? (clientY - r.bottom) : 0);
+          if (d < minVertDist) {
+            minVertDist = d;
+            chosen = frames[i];
+            if (d === 0) break;
+          }
+        }
+
+        const fr = chosen.getBoundingClientRect();
+        const page = parseInt(chosen.dataset.page, 10) || 1;
+        const xPct = clamp(((clientX - fr.left) / Math.max(1, fr.width)) * 100, 0, 100);
+        const yPct = clamp(((clientY - fr.top) / Math.max(1, fr.height)) * 100, 0, 100);
+
+        const pr = pane.getBoundingClientRect();
+        const relViewX = clamp((clientX - pr.left) / Math.max(1, pane.clientWidth), 0, 1);
+        const relViewY = clamp((clientY - pr.top) / Math.max(1, pane.clientHeight), 0, 1);
+
+        return { page, xPct, yPct, relViewX, relViewY };
+      }
+
+      function readPaneCenterDocPoint(pane) {
+        const pr = pane.getBoundingClientRect();
+        if (pr.width === 0 || pr.height === 0) return null;
+        return readDocPointAtClient(pane, pr.left + pane.clientWidth * 0.5, pr.top + pane.clientHeight * 0.5);
+      }
+
+      // Deterministic scroll-echo suppression so programmatic follower updates never bounce back
+      const progScrollState = new WeakMap();
+      function setPaneScrollSilently(pane, nextLeft, nextTop) {
+        pane.scrollLeft = Math.max(0, nextLeft);
+        pane.scrollTop = Math.max(0, nextTop);
+        progScrollState.set(pane, {
+          left: pane.scrollLeft,
+          top: pane.scrollTop,
+          until: performance.now() + 140
+        });
+      }
+
+      function isProgrammaticScrollEcho(pane) {
+        const ps = progScrollState.get(pane);
+        if (!ps) return false;
+        if (performance.now() <= ps.until && Math.abs(pane.scrollLeft - ps.left) <= 2 && Math.abs(pane.scrollTop - ps.top) <= 2) {
+          return true;
+        }
+        return false;
+      }
+
+      function positionPaneAtDocPoint(pane, page, xPct, yPct, relViewX, relViewY) {
+        const targetFrame = findFrameByPage(pane, page);
+        if (!targetFrame) return;
+
+        const pr = pane.getBoundingClientRect();
+        const fr = targetFrame.getBoundingClientRect();
+        if (fr.width === 0 || fr.height === 0) return;
+
+        const contentX = pane.scrollLeft + (fr.left - pr.left) + (xPct / 100) * fr.width;
+        const contentY = pane.scrollTop + (fr.top - pr.top) + (yPct / 100) * fr.height;
+
+        setPaneScrollSilently(
+          pane,
+          contentX - relViewX * pane.clientWidth,
+          contentY - relViewY * pane.clientHeight
+        );
+      }
+
+      /* ---------- Synchronized Scroll & Section Zoom ---------- */
+
+      let activeLeaderSide = 'old';
+      let syncLockSide = null;
+      let syncReleaseTimer = null;
+
+      function syncFollowerFromLeader(leaderSide) {
+        if (!state.syncEnabled || state.mode !== 'side') return;
+        const leaderPane = leaderSide === 'old' ? paneOld : paneNew;
+        const followerPane = leaderSide === 'old' ? paneNew : paneOld;
+
+        const pt = readPaneCenterDocPoint(leaderPane);
+        if (!pt) return;
+
+        const mapped = mapBijectiveY(leaderSide, pt.page, pt.xPct, pt.yPct);
+        const targetFrame = findFrameByPage(followerPane, mapped.page);
+        if (!targetFrame) return;
+
+        const pr = followerPane.getBoundingClientRect();
+        const fr = targetFrame.getBoundingClientRect();
+        if (fr.width === 0 || fr.height === 0) return;
+
+        const contentY = followerPane.scrollTop + (fr.top - pr.top) + (mapped.yPct / 100) * fr.height;
+        const targetTop = contentY - 0.5 * followerPane.clientHeight;
+        // Exact 1:1 horizontal pixel lock so columns/paragraphs never jump sideways!
+        setPaneScrollSilently(followerPane, leaderPane.scrollLeft, targetTop);
+      }
+
+      function bindPaneScroll(pane, side) {
+        pane.addEventListener('scroll', () => {
+          if (isProgrammaticScrollEcho(pane)) return;
+          schedulePersist();
+          if (side === 'old' || side === 'new') activeLeaderSide = side;
+          if (!state.syncEnabled || state.mode !== 'side' || (side !== 'old' && side !== 'new')) return;
+          if (syncLockSide && syncLockSide !== side) return;
+
+          syncLockSide = side;
+          clearTimeout(syncReleaseTimer);
+          syncReleaseTimer = setTimeout(() => { syncLockSide = null; }, 160);
+          syncFollowerFromLeader(side);
+        }, { passive: true });
+      }
+      bindPaneScroll(paneOld, 'old');
+      bindPaneScroll(paneNew, 'new');
+      bindPaneScroll(blinkViewport, 'blink');
+      bindPaneScroll(redlineViewport, 'redline');
+
+      function applyStageWidths() {
+        const w = `${state.zoom}%`;
+        stageOld.style.width = w;
+        stageNew.style.width = w;
+        stageBlinkOld.style.width = w;
+        stageBlinkNew.style.width = w;
+        stageRedline.style.width = w;
+
+        document.getElementById('zoom-readout').textContent = `${state.zoom}%`;
+        document.getElementById('btn-zoom-col').classList.toggle('active', state.zoom >= 195 && state.zoom <= 225);
+
+        const canPan = state.zoom > 100 && !state.areaSelectMode;
+        [paneOld, paneNew, blinkViewport, redlineViewport].forEach((el) => {
+          el.classList.toggle('can-pan', canPan);
+          el.classList.toggle('area-select-cursor', state.areaSelectMode);
+        });
+      }
+
+      function activeSinglePane() {
+        return state.mode === 'blink' ? blinkViewport : redlineViewport;
+      }
+
+      function setZoomAnchored(nextZoom, originSide, anchorClientX, anchorClientY, centerInPane) {
+        const clamped = clamp(Math.round(nextZoom), ZOOM_MIN, ZOOM_MAX);
+
+        if (state.mode === 'side') {
+          const leaderSide = (originSide === 'old' || originSide === 'new') ? originSide : activeLeaderSide;
+          activeLeaderSide = leaderSide;
+          const leaderPane = leaderSide === 'old' ? paneOld : paneNew;
+
+          const pt = (anchorClientX !== undefined && anchorClientY !== undefined)
+            ? readDocPointAtClient(leaderPane, anchorClientX, anchorClientY)
+            : readPaneCenterDocPoint(leaderPane);
+
+          state.zoom = clamped;
+          applyStageWidths();
+          if (pt) {
+            const rx = centerInPane ? 0.5 : pt.relViewX;
+            const ry = centerInPane ? 0.5 : pt.relViewY;
+            positionPaneAtDocPoint(leaderPane, pt.page, pt.xPct, pt.yPct, rx, ry);
+            // Align follower from leader's actual clamped viewport using the exact same bijective sync!
+            syncFollowerFromLeader(leaderSide);
+          }
+        } else {
+          const sp = activeSinglePane();
+          const pt = (anchorClientX !== undefined && anchorClientY !== undefined)
+            ? readDocPointAtClient(sp, anchorClientX, anchorClientY)
+            : readPaneCenterDocPoint(sp);
+
+          state.zoom = clamped;
+          applyStageWidths();
+          if (pt) {
+            const rx = centerInPane ? 0.5 : pt.relViewX;
+            const ry = centerInPane ? 0.5 : pt.relViewY;
+            positionPaneAtDocPoint(sp, pt.page, pt.xPct, pt.yPct, rx, ry);
+          }
+        }
+        schedulePersist();
+      }
+
+      /* ---------- Instant Non-Destructive Mode Switching ---------- */
+
+      function updateNoticeBanner() {
+        const bannerMsg = DIFF_DATA.meta.reflow_banner || '';
+        const warnings = DIFF_DATA.meta.warnings || [];
+        const fallbackMsg = (!bannerMsg && warnings.length) ? warnings[0] : '';
+        const msg = bannerMsg || fallbackMsg;
+        if (!msg || state.noticeDismissed) {
+          noticeBar.classList.add('hidden');
+          return;
+        }
+        noticeBar.classList.remove('hidden');
+        if (DIFF_DATA.meta.high_reflow_noise && hasRedline) {
+          if (state.mode === 'redline') {
+            noticeText.textContent = 'Layout/compiler reflow detected — showing LaTeX Redline for exact text edits.';
+            noticeSwitchBtn.textContent = 'View Side-by-Side';
+          } else {
+            noticeText.textContent = 'Layout/compiler reflow detected — switch to LaTeX Redline for exact text edits.';
+            noticeSwitchBtn.textContent = 'Switch to LaTeX Redline';
+          }
+          noticeSwitchBtn.classList.remove('hidden');
+        } else {
+          noticeText.textContent = msg;
+          noticeSwitchBtn.classList.add('hidden');
+        }
+      }
+
+      function syncVisibilityAndToolbar() {
+        if (state.mode === 'blink') ensureBlinkCloned();
+
+        splitWorkspace.classList.toggle('hidden', state.mode !== 'side');
+        blinkViewport.classList.toggle('hidden', state.mode !== 'blink');
+        redlineViewport.classList.toggle('hidden', state.mode !== 'redline');
+
+        if (blinkInitialized) {
+          stageBlinkOld.classList.toggle('hidden', state.blinkSide !== 'old');
+          stageBlinkNew.classList.toggle('hidden', state.blinkSide !== 'new');
+        }
+
+        document.querySelectorAll('.mode-btn').forEach((btn) => {
+          btn.classList.toggle('active', btn.dataset.mode === state.mode);
+          if (btn.id === 'tab-redline' && !hasRedline) btn.classList.add('hidden');
+        });
+        document.getElementById('blink-bar').classList.toggle('hidden', state.mode !== 'blink');
+        document.getElementById('redline-bar').classList.toggle('hidden', state.mode !== 'redline');
+        document.getElementById('btn-blink-old').classList.toggle('active', state.blinkSide === 'old');
+        document.getElementById('btn-blink-new').classList.toggle('active', state.blinkSide === 'new');
+        document.getElementById('btn-sync').classList.toggle('hidden', state.mode !== 'side');
+        document.getElementById('btn-sync').classList.toggle('active', state.syncEnabled);
+        document.getElementById('btn-area-zoom').classList.toggle('active', state.areaSelectMode);
+
+        const total = DIFF_DATA.hunks.length;
+        document.getElementById('change-counter').textContent = total === 0 ? '0/0' : `${state.activeHunkIdx + 1}/${total}`;
+        document.getElementById('btn-prev').disabled = total === 0;
+        document.getElementById('btn-next').disabled = total === 0;
+
+        document.getElementById('chk-highlights').checked = state.showBoxes;
+        [stageOld, stageNew, stageBlinkOld, stageBlinkNew].forEach((s) => {
+          s.classList.toggle('hide-highlights', !state.showBoxes);
+        });
+        applyStageWidths();
+        updateNoticeBanner();
+      }
+
+      function mapDocPoint(fromSide, page, xPct, yPct) {
+        const m = mapBijectiveY(fromSide, page, xPct, yPct);
+        return { page: m.page, xPct, yPct: m.yPct };
+      }
+
+      function switchModePreservingPosition(nextMode) {
+        if (nextMode === state.mode) return;
+        let refPt = null;
+        let refSide = 'new';
+        if (state.mode === 'side') {
+          refPt = readPaneCenterDocPoint(paneNew) || readPaneCenterDocPoint(paneOld);
+          refSide = 'new';
+        } else if (state.mode === 'blink') {
+          refPt = readPaneCenterDocPoint(blinkViewport);
+          refSide = state.blinkSide;
+        } else if (state.mode === 'redline') {
+          refPt = readPaneCenterDocPoint(redlineViewport);
+          refSide = 'new';
+        }
+
+        state.mode = nextMode;
+        syncVisibilityAndToolbar();
+        if (refPt) {
+          if (nextMode === 'side') {
+            const newPt = refSide === 'new' ? refPt : mapDocPoint('old', refPt.page, refPt.xPct, refPt.yPct);
+            const oldPt = refSide === 'old' ? refPt : mapDocPoint('new', newPt.page, newPt.xPct, newPt.yPct);
+            positionPaneAtDocPoint(paneOld, oldPt.page, oldPt.xPct, oldPt.yPct, 0.5, 0.5);
+            positionPaneAtDocPoint(paneNew, newPt.page, newPt.xPct, newPt.yPct, 0.5, 0.5);
+          } else if (nextMode === 'blink') {
+            const targetPt = refSide === state.blinkSide
+              ? refPt
+              : mapDocPoint(refSide, refPt.page, refPt.xPct, refPt.yPct);
+            positionPaneAtDocPoint(blinkViewport, targetPt.page, targetPt.xPct, targetPt.yPct, 0.5, 0.5);
+          } else if (nextMode === 'redline') {
+            positionPaneAtDocPoint(redlineViewport, refPt.page, refPt.xPct, refPt.yPct, 0.5, 0.5);
+          }
+        }
+        schedulePersist();
+      }
+
+      function flipBlinkSide(nextSide) {
+        if (state.blinkSide === nextSide) return;
+        ensureBlinkCloned();
+        const pt = readPaneCenterDocPoint(blinkViewport);
+        const prevSide = state.blinkSide;
+        state.blinkSide = nextSide;
+        syncVisibilityAndToolbar();
+        if (pt) {
+          const mapped = mapDocPoint(prevSide, pt.page, pt.xPct, pt.yPct);
+          positionPaneAtDocPoint(blinkViewport, mapped.page, mapped.xPct, mapped.yPct, 0.5, 0.5);
+        }
+        schedulePersist();
+      }
+
+      function updateActiveHighlightOnly() {
+        document.querySelectorAll('.hl-box.hl-active').forEach((el) => el.classList.remove('hl-active'));
+        if (state.activeHunkIdx >= 0) {
+          document.querySelectorAll(`.hl-box[data-hunk="${state.activeHunkIdx}"]`).forEach((el) => el.classList.add('hl-active'));
+        }
+      }
+
+      function renderDrawer() {
+        const listEl = document.getElementById('changes-list');
+        const items = DIFF_DATA.hunks.filter((h) => state.hunkFilter === 'all' || h.kind === state.hunkFilter);
+        if (!items.length) {
+          listEl.innerHTML = '<div class="muted" style="padding:8px 0;">No matching changes.</div>';
+          return;
+        }
+        listEl.innerHTML = items.map((h) => {
+          const color = h.kind === 'added' ? 'var(--success)' : (h.kind === 'removed' ? 'var(--error)' : 'var(--warning)');
+          const label = h.kind.charAt(0).toUpperCase() + h.kind.slice(1);
+          const pg = h.old_page && h.new_page
+            ? (h.old_page === h.new_page ? `p.${h.new_page}` : `p.${h.old_page}→p.${h.new_page}`)
+            : `p.${h.new_page || h.old_page}`;
+          const sel = h.id === state.activeHunkIdx ? ' selected' : '';
+          return `
+            <button data-hunk-jump="${h.id}" class="hunk-item${sel}">
+              <div class="toolbar-row">
+                <span style="font-weight:600;color:${color}">#${h.id + 1} · ${label}</span>
+                <span class="mono muted">${pg}</span>
+              </div>
+              ${h.old_text ? `<div class="hunk-del">− ${esc(h.old_text)}</div>` : ''}
+              ${h.new_text ? `<div class="hunk-ins">+ ${esc(h.new_text)}</div>` : ''}
+            </button>
+          `;
+        }).join('');
+      }
+
+      function selectHunk(idx, shouldScroll) {
+        const total = DIFF_DATA.hunks.length;
+        if (!total) return;
+        state.activeHunkIdx = ((idx % total) + total) % total;
+        const h = DIFF_DATA.hunks[state.activeHunkIdx];
+
+        if (state.mode === 'redline') {
+          state.mode = 'side';
+        } else if (state.mode === 'blink') {
+          if (h.kind === 'removed' && !h.new_page) state.blinkSide = 'old';
+          else if (h.kind === 'added' && !h.old_page) state.blinkSide = 'new';
+        }
+
+        syncVisibilityAndToolbar();
+        updateActiveHighlightOnly();
+        if (state.drawerOpen) renderDrawer();
+
+        if (shouldScroll) {
+          requestAnimationFrame(() => {
+            if (state.mode === 'side') {
+              let oPt = h.old_pt ? { page: h.old_pt[0], xPct: h.old_pt[1], yPct: h.old_pt[2] } : null;
+              let nPt = h.new_pt ? { page: h.new_pt[0], xPct: h.new_pt[1], yPct: h.new_pt[2] } : null;
+              if (!oPt && nPt) oPt = mapDocPoint('new', nPt.page, nPt.xPct, nPt.yPct);
+              if (!nPt && oPt) nPt = mapDocPoint('old', oPt.page, oPt.xPct, oPt.yPct);
+              if (oPt) positionPaneAtDocPoint(paneOld, oPt.page, oPt.xPct, oPt.yPct, 0.5, 0.42);
+              if (nPt) positionPaneAtDocPoint(paneNew, nPt.page, nPt.xPct, nPt.yPct, 0.5, 0.42);
+              // Keep horizontal framing matched if both hunks sit in the same column
+              if (oPt && nPt && (oPt.xPct <= 50) === (nPt.xPct <= 50)) {
+                setPaneScrollSilently(paneNew, paneOld.scrollLeft, paneNew.scrollTop);
+              }
+            } else if (state.mode === 'blink') {
+              const activeStage = state.blinkSide === 'old' ? stageBlinkOld : stageBlinkNew;
+              const box = activeStage.querySelector(`.hl-box[data-hunk="${state.activeHunkIdx}"]`);
+              if (box) box.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
+            }
+            schedulePersist();
+          });
+        } else {
+          schedulePersist();
+        }
+      }
+
+      /* ---------- Interactive Pan, Pinch-Zoom, Double-Click & Area Box-Zoom ---------- */
+
+      let panState = null;
+      let marqueeState = null;
+
+      function attachViewportInteractions(pane, side) {
+        pane.addEventListener('click', (e) => {
+          const box = e.target.closest('.hl-box');
+          if (box && !state.areaSelectMode) {
+            const idx = parseInt(box.dataset.hunk, 10);
+            if (!isNaN(idx)) selectHunk(idx, false);
+          }
+        });
+
+        pane.addEventListener('dblclick', (e) => {
+          if (e.target.closest('.page-frame')) {
+            e.preventDefault();
+            const nextZ = state.zoom < 165 ? 215 : 100;
+            setZoomAnchored(nextZ, side, e.clientX, e.clientY, true);
+          }
+        });
+
+        pane.addEventListener('wheel', (e) => {
+          if (e.ctrlKey || e.metaKey) {
+            e.preventDefault();
+            const delta = -e.deltaY * 0.7;
+            const step = Math.abs(delta) < 4 ? (delta > 0 ? 6 : -6) : delta;
+            setZoomAnchored(state.zoom + step, side, e.clientX, e.clientY, false);
+          }
+        }, { passive: false });
+
+        pane.addEventListener('mousedown', (e) => {
+          if (e.button !== 0) return;
+
+          if (state.areaSelectMode || e.shiftKey) {
+            if (!e.target.closest('.page-frame')) return;
+            e.preventDefault();
+            marqueeState = {
+              pane,
+              side,
+              x0: e.clientX,
+              y0: e.clientY,
+              x1: e.clientX,
+              y1: e.clientY
+            };
+            marqueeEl.style.left = `${e.clientX}px`;
+            marqueeEl.style.top = `${e.clientY}px`;
+            marqueeEl.style.width = '0px';
+            marqueeEl.style.height = '0px';
+            marqueeEl.classList.remove('hidden');
+            return;
+          }
+
+          if (state.zoom <= 100 || e.target.closest('.hl-box')) return;
+          e.preventDefault();
+          panState = {
+            pane,
+            side,
+            altFree: e.altKey,
+            x: e.clientX,
+            y: e.clientY,
+            sl: pane.scrollLeft,
+            st: pane.scrollTop
+          };
+          pane.classList.add('panning');
+        });
+      }
+
+      attachViewportInteractions(paneOld, 'old');
+      attachViewportInteractions(paneNew, 'new');
+      attachViewportInteractions(blinkViewport, 'blink');
+      attachViewportInteractions(redlineViewport, 'redline');
+
+      window.addEventListener('mousemove', (e) => {
+        if (marqueeState) {
+          marqueeState.x1 = e.clientX;
+          marqueeState.y1 = e.clientY;
+          marqueeEl.style.left = `${Math.min(marqueeState.x0, marqueeState.x1)}px`;
+          marqueeEl.style.top = `${Math.min(marqueeState.y0, marqueeState.y1)}px`;
+          marqueeEl.style.width = `${Math.abs(marqueeState.x1 - marqueeState.x0)}px`;
+          marqueeEl.style.height = `${Math.abs(marqueeState.y1 - marqueeState.y0)}px`;
+          return;
+        }
+
+        if (panState) {
+          const { pane, side, altFree } = panState;
+          syncLockSide = side;
+          pane.scrollLeft = panState.sl - (e.clientX - panState.x);
+          pane.scrollTop = panState.st - (e.clientY - panState.y);
+          if (!altFree && state.syncEnabled && state.mode === 'side' && (side === 'old' || side === 'new')) {
+            syncFollowerFromLeader(side);
+          }
+          schedulePersist();
+        }
+      });
+
+      window.addEventListener('mouseup', () => {
+        if (marqueeState) {
+          const m = marqueeState;
+          marqueeState = null;
+          marqueeEl.classList.add('hidden');
+
+          const boxW = Math.abs(m.x1 - m.x0);
+          const boxH = Math.abs(m.y1 - m.y0);
+          const cx = (m.x0 + m.x1) * 0.5;
+          const cy = (m.y0 + m.y1) * 0.5;
+
+          if (state.areaSelectMode) {
+            state.areaSelectMode = false;
+          }
+
+          if (boxW >= 16 && boxH >= 12) {
+            const scaleFactor = (m.pane.clientWidth / boxW) * 0.92;
+            setZoomAnchored(clamp(state.zoom * scaleFactor, 110, ZOOM_MAX), m.side, cx, cy, true);
+          } else {
+            setZoomAnchored(215, m.side, cx, cy, true);
+          }
+          syncVisibilityAndToolbar();
+          return;
+        }
+
+        if (panState) {
+          panState.pane.classList.remove('panning');
+          panState = null;
+          setTimeout(() => { syncLockSide = null; }, 80);
+          schedulePersist();
+        }
+      });
+
+      /* ---------- Toolbar & Lifecycle Events ---------- */
+
+      document.getElementById('btn-zoom-in').addEventListener('click', () => setZoomAnchored(state.zoom + 30));
+      document.getElementById('btn-zoom-out').addEventListener('click', () => setZoomAnchored(state.zoom - 30));
+      document.getElementById('zoom-readout').addEventListener('click', () => setZoomAnchored(100));
+      document.getElementById('btn-zoom-col').addEventListener('click', () => {
+        setZoomAnchored(state.zoom >= 195 && state.zoom <= 225 ? 100 : 210);
+      });
+
+      document.getElementById('btn-area-zoom').addEventListener('click', () => {
+        state.areaSelectMode = !state.areaSelectMode;
+        syncVisibilityAndToolbar();
+      });
+
+      document.getElementById('btn-sync').addEventListener('click', () => {
+        state.syncEnabled = !state.syncEnabled;
+        syncVisibilityAndToolbar();
+        if (state.syncEnabled && state.mode === 'side') syncFollowerFromLeader('old');
+        schedulePersist();
+      });
+
+      document.getElementById('changes-list').addEventListener('click', (e) => {
+        const btn = e.target.closest('[data-hunk-jump]');
+        if (btn) selectHunk(parseInt(btn.dataset.hunkJump, 10), true);
+      });
+
+      document.querySelectorAll('.mode-btn').forEach((btn) => {
+        btn.addEventListener('click', () => switchModePreservingPosition(btn.dataset.mode));
+      });
+      document.getElementById('btn-blink-old').addEventListener('click', () => flipBlinkSide('old'));
+      document.getElementById('btn-blink-new').addEventListener('click', () => flipBlinkSide('new'));
+      document.getElementById('btn-prev').addEventListener('click', () => selectHunk(state.activeHunkIdx <= 0 ? DIFF_DATA.hunks.length - 1 : state.activeHunkIdx - 1, true));
+      document.getElementById('btn-next').addEventListener('click', () => selectHunk(state.activeHunkIdx + 1, true));
+      document.getElementById('chk-highlights').addEventListener('change', (e) => {
+        state.showBoxes = e.target.checked;
+        syncVisibilityAndToolbar();
+        schedulePersist();
+      });
+      document.getElementById('btn-drawer').addEventListener('click', () => {
+        state.drawerOpen = !state.drawerOpen;
+        document.getElementById('changes-drawer').classList.toggle('hidden', !state.drawerOpen);
+        document.getElementById('btn-drawer').classList.toggle('active', state.drawerOpen);
+        if (state.drawerOpen) renderDrawer();
+        schedulePersist();
+      });
+      document.querySelectorAll('.flt-btn').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          state.hunkFilter = btn.dataset.filter;
+          document.querySelectorAll('.flt-btn').forEach((b) => b.classList.toggle('active', b.dataset.filter === state.hunkFilter));
+          renderDrawer();
+          schedulePersist();
+        });
+      });
+
+      window.addEventListener('keydown', (e) => {
+        if (['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement?.tagName)) return;
+        if (e.key === 'Escape' && state.areaSelectMode) {
+          state.areaSelectMode = false;
+          syncVisibilityAndToolbar();
+        } else if (e.code === 'Space' && state.mode === 'blink') {
+          e.preventDefault();
+          flipBlinkSide(state.blinkSide === 'old' ? 'new' : 'old');
+        } else if (e.key === 'j') {
+          selectHunk(state.activeHunkIdx + 1, true);
+        } else if (e.key === 'k') {
+          selectHunk(state.activeHunkIdx <= 0 ? DIFF_DATA.hunks.length - 1 : state.activeHunkIdx - 1, true);
+        } else if ((e.metaKey || e.ctrlKey) && (e.key === '=' || e.key === '+')) {
+          e.preventDefault();
+          setZoomAnchored(state.zoom + 30);
+        } else if ((e.metaKey || e.ctrlKey) && e.key === '-') {
+          e.preventDefault();
+          setZoomAnchored(state.zoom - 30);
+        } else if ((e.metaKey || e.ctrlKey) && e.key === '0') {
+          e.preventDefault();
+          setZoomAnchored(100);
+        }
+      });
+
+      // Flush state immediately when user switches away from this side-pane tab
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'hidden') persistViewNow();
+      });
+      window.addEventListener('pagehide', persistViewNow);
+
+      /* ---------- Initial Mount & Saved State Restoration ---------- */
+
+      const saved = readStorageRaw();
+      if (saved) {
+        if (saved.mode && (saved.mode !== 'redline' || hasRedline)) state.mode = saved.mode;
+        if (saved.blinkSide === 'old' || saved.blinkSide === 'new') state.blinkSide = saved.blinkSide;
+        if (typeof saved.activeHunkIdx === 'number') state.activeHunkIdx = saved.activeHunkIdx;
+        if (typeof saved.showBoxes === 'boolean') state.showBoxes = saved.showBoxes;
+        if (typeof saved.zoom === 'number') state.zoom = clamp(saved.zoom, ZOOM_MIN, ZOOM_MAX);
+        if (typeof saved.syncEnabled === 'boolean') state.syncEnabled = saved.syncEnabled;
+        if (typeof saved.drawerOpen === 'boolean') state.drawerOpen = saved.drawerOpen;
+        if (typeof saved.hunkFilter === 'string') state.hunkFilter = saved.hunkFilter;
+        if (typeof saved.noticeDismissed === 'boolean') state.noticeDismissed = saved.noticeDismissed;
+      }
+
+      syncVisibilityAndToolbar();
+      updateActiveHighlightOnly();
+      if (state.drawerOpen) {
+        document.getElementById('changes-drawer').classList.remove('hidden');
+        document.getElementById('btn-drawer').classList.add('active');
+        document.querySelectorAll('.flt-btn').forEach((b) => b.classList.toggle('active', b.dataset.filter === state.hunkFilter));
+        renderDrawer();
+      }
+
+      if (saved) {
+        const restoreScrollPositions = () => {
+          if (state.mode === 'side') {
+            if (saved.oldPt) positionPaneAtDocPoint(paneOld, saved.oldPt.page, saved.oldPt.xPct, saved.oldPt.yPct, 0.5, 0.5);
+            if (saved.newPt) positionPaneAtDocPoint(paneNew, saved.newPt.page, saved.newPt.xPct, saved.newPt.yPct, 0.5, 0.5);
+          } else if (state.mode === 'blink' && saved.blinkPt) {
+            positionPaneAtDocPoint(blinkViewport, saved.blinkPt.page, saved.blinkPt.xPct, saved.blinkPt.yPct, 0.5, 0.5);
+          } else if (state.mode === 'redline' && saved.redlinePt) {
+            positionPaneAtDocPoint(redlineViewport, saved.redlinePt.page, saved.redlinePt.xPct, saved.redlinePt.yPct, 0.5, 0.5);
+          }
+        };
+        restoreScrollPositions();
+        requestAnimationFrame(restoreScrollPositions);
+      }
+    })();
+  </script>
+</body>
+</html>

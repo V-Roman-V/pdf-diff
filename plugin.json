@@ -1,0 +1,12 @@
+{
+  "name": "pdf-diff",
+  "displayName": "PDF & LaTeX Diff",
+  "description": "Persistent side-pane PDF & LaTeX diff extension (Sidecar UI + /pdf-diff skill) with instant tab switching, server-persisted zoom/scroll state, and latexdiff redlines.",
+  "version": "2.0.0",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Compare the old and new PDF versions of my paper",
+    "Show a PDF and LaTeX redline diff against the previous Git commit",
+    "Compare draft_v1.pdf and draft_v2.pdf and summarize what changed"
+  ]
+}

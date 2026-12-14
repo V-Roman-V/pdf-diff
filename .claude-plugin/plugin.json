@@ -1,0 +1,5 @@
+{
+  "name": "pdf-diff",
+  "description": "Compare PDF files, Git-tracked PDFs, or LaTeX (.tex) article revisions with side-by-side semantic diffs and latexdiff redlines.",
+  "version": "2.0.0"
+}

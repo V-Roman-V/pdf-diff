@@ -1,0 +1,6 @@
+{
+  "name": "pdf_diff_viewer",
+  "version": "2.0.0",
+  "type": "module",
+  "description": "Persistent PDF & LaTeX diff sidecar for Google Antigravity"
+}
