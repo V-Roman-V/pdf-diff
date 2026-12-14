@@ -279,15 +279,29 @@ def _sort_page_lines_reading_order(
             col_right.clear()
 
     for item in sorted(split_lines, key=lambda r: (r[1], r[0])):
-        lx0, _ly0, lx1, _ly1, _w = item
+        lx0, ly0, lx1, ly1, _w = item
         if lx1 <= 0.515 * pw:
             col_left.append(item)
         elif lx0 >= 0.485 * pw:
             col_right.append(item)
         else:
-            # Center-spanning title, author block, or full-width figure*/table*
+            # Center-spanning title, author block, or full-width figure*/table*:
+            # keep any right-side fragments on the same visual row so they stay
+            # to the right of this center-spanning item instead of jumping before it.
+            lh = max(1.0, ly1 - ly0)
+            same_row_right = []
+            above_right = []
+            for r in col_right:
+                rh = max(1.0, r[3] - r[1])
+                overlap = min(r[3], ly1) - max(r[1], ly0)
+                if overlap >= 0.5 * min(lh, rh):
+                    same_row_right.append(r)
+                else:
+                    above_right.append(r)
+            col_right[:] = above_right
             _flush_cols()
             ordered.append(item)
+            col_right.extend(same_row_right)
 
     _flush_cols()
     return ordered
@@ -520,46 +534,62 @@ def extract_pdf_words(pdf_path: Path, ignore_margin_furniture: bool = True) -> t
                     )
                 )
 
-    # Stitch end-of-line hyphenated word wraps across lines, columns, AND page breaks
+    # Stitch end-of-line hyphen/en-dash wraps across lines, columns, AND page breaks
+    # (covers both soft-hyphenated words like "con-" + "straints" and hard-hyphen/en-dash
+    # ranges/compounds like "[10–" + "12,", "20%–" + "66%", "3-" + "D", "LiDAR-" + "Inertial")
     stitched: list[WordToken] = []
     idx = 0
     while idx < len(tokens):
         cur = tokens[idx]
-        if (
-            idx + 1 < len(tokens)
-            and len(cur.norm) >= 2
-            and cur.norm.endswith("-")
-            and cur.norm[:-1].replace("-", "").isalpha()
-        ):
+        if idx + 1 < len(tokens) and len(cur.norm) >= 2 and cur.norm.endswith("-"):
             nxt = tokens[idx + 1]
             cur_h = max(1.0, cur.y_max - cur.y_min)
             # Wrapped to next line in same column, top of next column on same page, or next page
             same_line = nxt.page == cur.page and abs(nxt.y_min - cur.y_min) <= 0.45 * cur_h
             wrapped = not same_line and (nxt.page in (cur.page, cur.page + 1))
-            nxt_core = re.sub(r"[.,;:!?)\]]+$", "", nxt.norm)
-            if wrapped and nxt_core and nxt_core[0].islower() and nxt_core.isalpha():
-                stitched.append(
-                    WordToken(
-                        page=cur.page,
-                        text=cur.text[:-1] + nxt.text,
-                        norm=cur.norm[:-1] + nxt.norm,
-                        x_min=cur.x_min,
-                        y_min=cur.y_min,
-                        x_max=cur.x_max,
-                        y_max=cur.y_max,
-                        page_w=cur.page_w,
-                        page_h=cur.page_h,
-                        col_x=cur.col_x,
-                        alt_hyphen_norm=cur.norm + nxt.norm,
-                        sub_boxes=[
-                            WordBox(cur.page, cur.x_min, cur.y_min, cur.x_max, cur.y_max, cur.page_w, cur.page_h),
-                            WordBox(nxt.page, nxt.x_min, nxt.y_min, nxt.x_max, nxt.y_max, nxt.page_w, nxt.page_h),
-                        ],
-                        raw_pair=(cur, nxt),
-                    )
+            if wrapped and nxt.norm:
+                nxt_core = re.sub(r"[.,;:!?)\]]+$", "", nxt.norm)
+                is_soft_word = (
+                    cur.norm[:-1].replace("-", "").isalpha()
+                    and bool(nxt_core)
+                    and nxt_core[0].islower()
+                    and nxt_core.isalpha()
                 )
-                idx += 2
-                continue
+                is_hard_dash_wrap = (
+                    (cur.norm[-2].isalnum() or cur.norm[-2] == "%")
+                    and nxt.norm[0].isalnum()
+                )
+                if is_soft_word or is_hard_dash_wrap:
+                    if is_soft_word:
+                        joined_text = cur.text[:-1] + nxt.text
+                        primary_norm = cur.norm[:-1] + nxt.norm
+                        alt_norm = cur.norm + nxt.norm
+                    else:
+                        joined_text = cur.text + nxt.text
+                        primary_norm = cur.norm + nxt.norm
+                        alt_norm = cur.norm[:-1] + nxt.norm
+                    stitched.append(
+                        WordToken(
+                            page=cur.page,
+                            text=joined_text,
+                            norm=primary_norm,
+                            x_min=cur.x_min,
+                            y_min=cur.y_min,
+                            x_max=cur.x_max,
+                            y_max=cur.y_max,
+                            page_w=cur.page_w,
+                            page_h=cur.page_h,
+                            col_x=cur.col_x,
+                            alt_hyphen_norm=alt_norm,
+                            sub_boxes=[
+                                WordBox(cur.page, cur.x_min, cur.y_min, cur.x_max, cur.y_max, cur.page_w, cur.page_h),
+                                WordBox(nxt.page, nxt.x_min, nxt.y_min, nxt.x_max, nxt.y_max, nxt.page_w, nxt.page_h),
+                            ],
+                            raw_pair=(cur, nxt),
+                        )
+                    )
+                    idx += 2
+                    continue
         stitched.append(cur)
         idx += 1
 
@@ -626,6 +656,33 @@ def cancel_reflow_transpositions(
     cancelled_new: set[int] = set()
     transposed_anchors: list[list[float | int]] = []
     transposed_idx_pairs: list[tuple[int, int]] = []
+
+    # Pass 0: cancel identical tokens at the exact same (page, bbox) — unmoved diagram/table
+    # labels whose reading order shifted only because an adjacent label resized.
+    ins_by_page_norm: dict[tuple[int, str], list[int]] = collections.defaultdict(list)
+    for j in ins_indices:
+        if j not in tiny_eq_new:
+            nt = new_tokens[j]
+            ins_by_page_norm[(nt.page, new_norms[j])].append(j)
+    for i in del_indices:
+        if i in tiny_eq_old or i in cancelled_old:
+            continue
+        ot = old_tokens[i]
+        cands = ins_by_page_norm.get((ot.page, old_norms[i]))
+        if not cands:
+            continue
+        for j in cands:
+            if j in cancelled_new:
+                continue
+            nt = new_tokens[j]
+            if (
+                abs(ot.x_min - nt.x_min) <= 3.0
+                and abs(ot.y_min - nt.y_min) <= 3.0
+                and abs(ot.x_max - nt.x_max) <= 3.0
+            ):
+                cancelled_old.add(i)
+                cancelled_new.add(j)
+                break
 
     # Pass 1..16: iteratively cancel >=4-word & >=15-char transposed passages
     for _pass in range(16):
@@ -987,11 +1044,14 @@ def compute_semantic_diff(
         if not o_slice and not n_slice:
             continue
 
-        # Ignore pure soft-hyphenation splits (e.g. ["constraints."] vs ["con-", "straints."] across a float)
+        # Ignore pure line-wrap hyphen/en-dash splits (e.g. ["constraints."] vs ["con-", "straints."]
+        # or ["[10-12,"] vs ["[10-", "12,"])
         if o_slice and n_slice:
             o_dehyph = "".join(t.norm[:-1] if t.norm.endswith("-") else t.norm for t in o_slice)
             n_dehyph = "".join(t.norm[:-1] if t.norm.endswith("-") else t.norm for t in n_slice)
-            if o_dehyph == n_dehyph:
+            o_joined = "".join(t.norm for t in o_slice)
+            n_joined = "".join(t.norm for t in n_slice)
+            if o_dehyph == n_dehyph or o_joined == n_joined:
                 continue
 
         old_str = " ".join(t.text for t in o_slice)
