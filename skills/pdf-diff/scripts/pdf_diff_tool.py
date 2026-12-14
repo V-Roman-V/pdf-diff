@@ -183,6 +183,42 @@ def infer_latex_engine(tex_path: Path | None, reference_pdf: Path | None, reques
     return "pdflatex"
 
 
+def _order_column_lines(
+    col_lines: list[tuple[float, float, float, float, list[tuple[str, float, float, float, float]]]],
+) -> list[tuple[float, float, float, float, list[tuple[str, float, float, float, float]]]]:
+    """
+    Order lines top-to-bottom while keeping fragments on the same visual line
+    (italic/roman font splits, math subscripts/superscripts) ordered left-to-right
+    instead of sub-point yMin jitter, without merging distinct vertical rows.
+    """
+    if len(col_lines) <= 1:
+        return list(col_lines)
+    by_y = sorted(col_lines, key=lambda r: (r[1], r[0]))
+    rows: list[tuple[float, float, list[tuple[float, float, float, float, list[tuple[str, float, float, float, float]]]]]] = []
+    for item in by_y:
+        _lx0, ly0, _lx1, ly1, _w = item
+        lh = max(1.0, ly1 - ly0)
+        placed = False
+        for idx_r in range(len(rows) - 1, max(-1, len(rows) - 5), -1):
+            ay0, ay1, items = rows[idx_r]
+            rh = max(1.0, ay1 - ay0)
+            overlap = min(ly1, ay1) - max(ly0, ay0)
+            if overlap >= 0.55 * min(lh, rh) and abs(ly0 - ay0) <= 0.45 * max(lh, rh):
+                items.append(item)
+                placed = True
+                break
+        if not placed:
+            rows.append((ly0, ly1, [item]))
+
+    out: list[tuple[float, float, float, float, list[tuple[str, float, float, float, float]]]] = []
+    for _ay0, _ay1, items in rows:
+        if len(items) == 1:
+            out.append(items[0])
+        else:
+            out.extend(sorted(items, key=lambda r: (r[0], r[1])))
+    return out
+
+
 def _sort_page_lines_reading_order(
     lines_data: list[tuple[float, float, float, float, list[tuple[str, float, float, float, float]]]],
     pw: float,
@@ -203,9 +239,9 @@ def _sort_page_lines_reading_order(
         for w in ws[1:]:
             prev = cur_group[-1]
             crosses_gutter = (
-                prev[2] <= 0.515 * pw
+                prev[3] <= 0.515 * pw
                 and w[1] >= 0.485 * pw
-                and (w[1] - prev[2]) >= 10.0
+                and (w[1] - prev[3]) >= 10.0
             )
             if crosses_gutter:
                 gx0 = min(x[1] for x in cur_group)
@@ -226,7 +262,7 @@ def _sort_page_lines_reading_order(
     right_cnt = sum(1 for lx0, _ly0, lx1, _ly1, _w in split_lines if lx0 >= 0.485 * pw and lx1 > 0.58 * pw)
     if left_cnt < 3 or right_cnt < 3:
         # Single-column page
-        return sorted(split_lines, key=lambda r: (round(r[1], 1), r[0]))
+        return _order_column_lines(split_lines)
 
     # Two-column page: segment vertically by center-spanning blocks (\maketitle, figure*, table*)
     ordered: list[tuple[float, float, float, float, list[tuple[str, float, float, float, float]]]] = []
@@ -235,10 +271,10 @@ def _sort_page_lines_reading_order(
 
     def _flush_cols() -> None:
         if col_left:
-            ordered.extend(sorted(col_left, key=lambda r: (round(r[1], 1), r[0])))
+            ordered.extend(_order_column_lines(col_left))
             col_left.clear()
         if col_right:
-            ordered.extend(sorted(col_right, key=lambda r: (round(r[1], 1), r[0])))
+            ordered.extend(_order_column_lines(col_right))
             col_right.clear()
 
     for item in sorted(split_lines, key=lambda r: (r[1], r[0])):
