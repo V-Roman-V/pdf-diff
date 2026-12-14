@@ -319,7 +319,7 @@ def _identify_isolated_header_footer_indices(
             if item[1][4]
         ]
         blocked = {"figure", "fig.", "table", "algorithm", "theorem", "lemma", "section"}
-        if top_y1 < 0.115 * ph and (next_y0 - top_y1) >= 8.0 and not (set(first_words) & blocked):
+        if top_y1 < 0.125 * ph and (next_y0 - top_y1) >= 8.0 and not (set(first_words) & blocked):
             hdr_set = {item[0] for item in top_band}
 
     bot_y0 = by_y[-1][1][1]
@@ -329,8 +329,8 @@ def _identify_isolated_header_footer_indices(
     ftr_set: set[int] = set()
     if rest_before_bot:
         bot_min_y0 = min(item[1][1] for item in bot_band)
-        prev_y1 = max(item[1][3] for item in rest_before_bot[-3:])
-        if bot_min_y0 > 0.885 * ph and (bot_min_y0 - prev_y1) >= 8.0:
+        prev_y1 = max(item[1][3] for item in rest_before_bot)
+        if bot_min_y0 > 0.80 * ph and (bot_min_y0 - prev_y1) >= 8.0:
             ftr_set = {item[0] for item in bot_band}
 
     return hdr_set, ftr_set
@@ -481,15 +481,16 @@ def extract_pdf_words(pdf_path: Path, ignore_margin_furniture: bool = True) -> t
             l_center = 50.0
             r_center = 50.0
 
-        for l_idx, (lx0, _ly0, lx1, _ly1, w_list) in enumerate(lines_data):
+        for l_idx, (lx0, ly0, lx1, _ly1, w_list) in enumerate(lines_data):
             if ignore_margin_furniture and (l_idx in hdr_set or l_idx in ftr_set):
                 sig = _line_header_signature(w_list)
-                if sig in ("#", "page #", "page # of #", "- # -"):
-                    continue
                 if l_idx in hdr_set and num_pages >= 2 and margin_sig_counts[("top", sig)] >= 2:
                     continue
-                if l_idx in ftr_set and num_pages >= 2 and margin_sig_counts[("bot", sig)] >= 2:
-                    continue
+                if l_idx in ftr_set:
+                    if num_pages >= 2 and margin_sig_counts[("bot", sig)] >= 2:
+                        continue
+                    if ly0 > 0.885 * ph and sig in ("#", "page #", "page # of #", "- # -", "# / #", "# of #"):
+                        continue
 
             if is_two_col:
                 line_col_x = l_center if lx1 <= 0.515 * pw else (r_center if lx0 >= 0.485 * pw else 50.0)
