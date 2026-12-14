@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import base64
 import collections
+from concurrent.futures import ThreadPoolExecutor
 import difflib
 import hashlib
 import html
@@ -396,7 +397,13 @@ def extract_pdf_words(pdf_path: Path, ignore_margin_furniture: bool = True) -> t
     num_pages = len(pages_el)
 
     parsed_pages: list[
-        tuple[float, float, list[tuple[float, float, float, float, list[tuple[str, float, float, float, float]]]]]
+        tuple[
+            float,
+            float,
+            list[tuple[float, float, float, float, list[tuple[str, float, float, float, float]]]],
+            set[int],
+            set[int],
+        ]
     ] = []
     margin_sig_counts: collections.Counter[tuple[str, str]] = collections.Counter()
 
@@ -457,17 +464,12 @@ def extract_pdf_words(pdf_path: Path, ignore_margin_furniture: bool = True) -> t
             for fi in ftr_set:
                 margin_sig_counts[("bot", _line_header_signature(lines_data[fi][4]))] += 1
 
-        parsed_pages.append((pw, ph, lines_data))
+        parsed_pages.append((pw, ph, lines_data, hdr_set, ftr_set))
 
     tokens: list[WordToken] = []
-    for p_idx, (pw, ph, lines_data) in enumerate(parsed_pages, start=1):
+    for p_idx, (pw, ph, lines_data, hdr_set, ftr_set) in enumerate(parsed_pages, start=1):
         lineno_skip = (
             _detect_margin_line_number_words(lines_data, pw) if ignore_margin_furniture else set()
-        )
-        hdr_set, ftr_set = (
-            _identify_isolated_header_footer_indices(lines_data, ph)
-            if ignore_margin_furniture
-            else (set(), set())
         )
         # Compute stable column horizontal centers for this page so intra-column word
         # wraps never cause horizontal jumps during synchronized zoom/pan.
@@ -659,12 +661,13 @@ def cancel_reflow_transpositions(
                         cancelled_old.update(sub_o)
                         cancelled_new.update(sub_n)
                         found_any = True
-                        for idx_in_sub in range(len(sub_o)):
-                            transposed_idx_pairs.append((sub_o[idx_in_sub], sub_n[idx_in_sub]))
                         for step in range(0, len(sub_o), 8):
+                            transposed_idx_pairs.append((sub_o[step], sub_n[step]))
                             op, ox, oy = _tok_anchor_pt(old_tokens[sub_o[step]])
                             np, nx, ny = _tok_anchor_pt(new_tokens[sub_n[step]])
                             transposed_anchors.append([op, ox, oy, np, nx, ny])
+                        if len(sub_o) > 1:
+                            transposed_idx_pairs.append((sub_o[-1], sub_n[-1]))
                     run_start = k
         if not found_any:
             break
@@ -919,6 +922,7 @@ def compute_semantic_diff(
     dict[int, list[dict[str, Any]]],
     list[dict[str, Any]],
     dict[str, int],
+    list[list[float | int]],
 ]:
     """Run global concatenated document word diff and filter float/column transpositions."""
     base_old_vocab = {t.norm for t in old_tokens} | {t.alt_hyphen_norm for t in old_tokens if t.alt_hyphen_norm}
@@ -1113,8 +1117,23 @@ def _jpeg_dimensions(data: bytes) -> tuple[int, int]:
     return 1275, 1650
 
 
+def _jpeg_dimensions_from_file(jpg_path: Path) -> tuple[int, int]:
+    """Read JPEG dimensions without loading the entire file when SOF is in the header."""
+    with jpg_path.open("rb") as fh:
+        head = fh.read(65536)
+    dims = _jpeg_dimensions(head)
+    if dims != (1275, 1650) or len(head) < 65536:
+        return dims
+    return _jpeg_dimensions(jpg_path.read_bytes())
+
+
 def render_pdf_pages_jpeg(
-    pdf_path: Path, out_dir: Path, prefix: str, dpi: int, quality: int = 82
+    pdf_path: Path,
+    out_dir: Path,
+    prefix: str,
+    dpi: int,
+    quality: int = 80,
+    encode_data_uri: bool = True,
 ) -> list[tuple[Path, str, int, int]]:
     """Render all PDF pages directly to optimized JPEGs in one fast `pdftoppm` pass."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1134,9 +1153,13 @@ def render_pdf_pages_jpeg(
     jpg_files = sorted(out_dir.glob(f"{prefix}-*.jpg"))
     out: list[tuple[Path, str, int, int]] = []
     for p in jpg_files:
-        raw = p.read_bytes()
-        w, h = _jpeg_dimensions(raw)
-        uri = "data:image/jpeg;base64," + base64.b64encode(raw).decode("ascii")
+        if encode_data_uri:
+            raw = p.read_bytes()
+            w, h = _jpeg_dimensions(raw)
+            uri = "data:image/jpeg;base64," + base64.b64encode(raw).decode("ascii")
+        else:
+            w, h = _jpeg_dimensions_from_file(p)
+            uri = ""
         out.append((p, uri, w, h))
     return out
 
@@ -1392,7 +1415,22 @@ def resolve_inputs(args: argparse.Namespace, tmp_dir: Path) -> dict[str, Any]:
             shutil.copytree(
                 repo_root,
                 new_tree,
-                ignore=shutil.ignore_patterns(".git", "__pycache__"),
+                ignore=shutil.ignore_patterns(
+                    ".git",
+                    "__pycache__",
+                    "*.aux",
+                    "*.log",
+                    "*.out",
+                    "*.bbl",
+                    "*.blg",
+                    "*.fls",
+                    "*.fdb_latexmk",
+                    "*.synctex.gz",
+                    "*.toc",
+                    "*.lof",
+                    "*.lot",
+                    ".DS_Store",
+                ),
             )
             new_tex_label = f"{Path(rel_tex).name} (working tree)"
         new_tex = new_tree / rel_tex
@@ -1438,11 +1476,22 @@ def resolve_inputs(args: argparse.Namespace, tmp_dir: Path) -> dict[str, Any]:
                 compiler_mismatch_unrecompiled = True
 
     if old_tex and new_tex:
-        if not old_pdf:
-            old_pdf = compile_latex_file(old_tex, engine=chosen_engine)
+        need_old = not old_pdf
+        need_new = not new_pdf
+        if need_old and need_new:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f_old = pool.submit(compile_latex_file, old_tex, chosen_engine)
+                f_new = pool.submit(compile_latex_file, new_tex, chosen_engine)
+                old_pdf = f_old.result()
+                new_pdf = f_new.result()
+        else:
+            if need_old:
+                old_pdf = compile_latex_file(old_tex, engine=chosen_engine)
+            if need_new:
+                new_pdf = compile_latex_file(new_tex, engine=chosen_engine)
+        if need_old:
             old_label = old_label or old_tex_label or old_tex.name
-        if not new_pdf:
-            new_pdf = compile_latex_file(new_tex, engine=chosen_engine)
+        if need_new:
             new_label = new_label or new_tex_label or new_tex.name
 
     if not old_pdf or not new_pdf:
@@ -1537,8 +1586,15 @@ def write_sidecar_bundle(
             "hunk_count": payload["stats"]["hunk_count"],
         },
     )
-    idx_data = {"latest_doc_id": doc_id, "updated_at": now_ts, "docs": filtered[:20]}
+    kept_docs = filtered[:20]
+    idx_data = {"latest_doc_id": doc_id, "updated_at": now_ts, "docs": kept_docs}
     idx_path.write_text(json.dumps(idx_data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # Prune stale bundle directories no longer referenced by index.json
+    kept_ids = {d.get("doc_id") for d in kept_docs if d.get("doc_id")}
+    for child in root.iterdir():
+        if child.is_dir() and re.fullmatch(r"[0-9a-f]{8,24}", child.name) and child.name not in kept_ids:
+            shutil.rmtree(child, ignore_errors=True)
     return bundle_dir
 
 
@@ -1570,8 +1626,8 @@ def main() -> int:
     )
     parser.add_argument("--out", help="Optional standalone HTML export path")
     parser.add_argument("--save-redline-pdf", help="Optional path to also save compiled latexdiff PDF")
-    parser.add_argument("--dpi", type=int, default=155, help="Render resolution in DPI (default: 155)")
-    parser.add_argument("--quality", type=int, default=82, help="JPEG quality 1-100 (default: 82)")
+    parser.add_argument("--dpi", type=int, default=150, help="Render resolution in DPI (default: 150)")
+    parser.add_argument("--quality", type=int, default=80, help="JPEG quality 1-100 (default: 80)")
     parser.add_argument(
         "--latex-engine",
         choices=["auto", "pdflatex", "xelatex", "lualatex", "tectonic"],
@@ -1596,24 +1652,28 @@ def main() -> int:
         new_tex: Path | None = resolved["new_tex"]
         chosen_engine: str = resolved["latex_engine"]
 
-        # 1. Full-document semantic extraction & reflow-filtered diff
-        old_page_count, old_tokens = extract_pdf_words(
-            old_pdf, ignore_margin_furniture=not args.keep_page_numbers
-        )
-        new_page_count, new_tokens = extract_pdf_words(
-            new_pdf, ignore_margin_furniture=not args.keep_page_numbers
-        )
+        # 1. Full-document semantic extraction & reflow-filtered diff (parallelized)
+        ignore_furniture = not args.keep_page_numbers
+        need_data_uri = bool(args.out)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_old_toks = pool.submit(extract_pdf_words, old_pdf, ignore_furniture)
+            f_new_toks = pool.submit(extract_pdf_words, new_pdf, ignore_furniture)
+            old_page_count, old_tokens = f_old_toks.result()
+            new_page_count, new_tokens = f_new_toks.result()
         old_boxes, new_boxes, hunks, diff_stats, sync_anchors = compute_semantic_diff(
             old_tokens, new_tokens
         )
 
-        # 2. Render Old & New PDF pages directly to optimized JPEGs
-        old_imgs = render_pdf_pages_jpeg(
-            old_pdf, tmp_dir / "old_pages", "old", args.dpi, args.quality
-        )
-        new_imgs = render_pdf_pages_jpeg(
-            new_pdf, tmp_dir / "new_pages", "new", args.dpi, args.quality
-        )
+        # 2. Render Old & New PDF pages directly to optimized JPEGs (parallelized)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_old_imgs = pool.submit(
+                render_pdf_pages_jpeg, old_pdf, tmp_dir / "old_pages", "old", args.dpi, args.quality, need_data_uri
+            )
+            f_new_imgs = pool.submit(
+                render_pdf_pages_jpeg, new_pdf, tmp_dir / "new_pages", "new", args.dpi, args.quality, need_data_uri
+            )
+            old_imgs = f_old_imgs.result()
+            new_imgs = f_new_imgs.result()
 
         # 3. Optional LaTeX redline PDF via latexdiff + source churn comparison
         redline_imgs: list[tuple[Path, str, int, int]] = []
@@ -1634,7 +1694,12 @@ def main() -> int:
                 if redline_dest:
                     saved_redline_str = str(redline_dest)
                 redline_imgs = render_pdf_pages_jpeg(
-                    redline_pdf, tmp_dir / "redline_pages", "redline", args.dpi, args.quality
+                    redline_pdf,
+                    tmp_dir / "redline_pages",
+                    "redline",
+                    args.dpi,
+                    args.quality,
+                    encode_data_uri=need_data_uri,
                 )
                 if args.out:
                     redline_stage_html = build_stage_html(
@@ -1735,30 +1800,47 @@ def main() -> int:
             out_path.write_text(final_html, encoding="utf-8")
             out_html_str = str(out_path)
 
-        summary = {
+        def _compact_hunk(h: dict[str, Any]) -> dict[str, Any]:
+            item: dict[str, Any] = {
+                "kind": h["kind"],
+                "pages": f"{h['old_page'] or '-'}->{h['new_page'] or '-'}",
+            }
+            if h["old_text"]:
+                ot = h["old_text"]
+                item["old"] = ot[:120] + ("…" if len(ot) > 120 else "")
+            if h["new_text"]:
+                nt = h["new_text"]
+                item["new"] = nt[:120] + ("…" if len(nt) > 120 else "")
+            return item
+
+        summary: dict[str, Any] = {
             "doc_id": doc_id,
-            "sidecar_bundle": sidecar_bundle_str,
-            "sidecar_link": "sidecar://pdf-diff/viewer/",
-            "output_html": out_html_str,
             "old_label": resolved["old_label"],
             "new_label": resolved["new_label"],
-            "old_producer": resolved["old_producer"],
-            "new_producer": resolved["new_producer"],
-            "compiler_mismatch_recompiled": resolved["compiler_mismatch_recompiled"],
             "old_pages": payload["stats"]["old_pages"],
             "new_pages": payload["stats"]["new_pages"],
             "added_words": diff_stats["added_words"],
             "removed_words": diff_stats["removed_words"],
             "hunk_count": diff_stats["hunk_count"],
-            "tex_changed_tokens": tex_changed_tokens,
-            "high_reflow_noise": high_reflow_noise,
             "default_mode": default_mode,
-            "redline_compiled": redline_compiled,
-            "redline_pdf": saved_redline_str or None,
-            "warnings": resolved["warnings"],
-            "sample_hunks": hunks[:8],
         }
-        print(json.dumps(summary, indent=2, ensure_ascii=False))
+        if sidecar_bundle_str:
+            summary["sidecar_link"] = "sidecar://pdf-diff/viewer/"
+            summary["sidecar_bundle"] = sidecar_bundle_str
+        if out_html_str:
+            summary["output_html"] = out_html_str
+        if saved_redline_str:
+            summary["redline_pdf"] = saved_redline_str
+        if tex_changed_tokens is not None:
+            summary["tex_changed_tokens"] = tex_changed_tokens
+        if high_reflow_noise:
+            summary["high_reflow_noise"] = True
+        if resolved["compiler_mismatch_recompiled"]:
+            summary["compiler_mismatch_recompiled"] = True
+        if resolved["warnings"]:
+            summary["warnings"] = resolved["warnings"]
+        summary["sample_hunks"] = [_compact_hunk(h) for h in hunks[:8]]
+        print(json.dumps(summary, ensure_ascii=False, separators=(",", ":")))
     return 0
 
 
