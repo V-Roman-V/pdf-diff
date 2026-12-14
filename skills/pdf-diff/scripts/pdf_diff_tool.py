@@ -569,6 +569,10 @@ def _tok_anchor_pt(t: WordToken) -> tuple[int, float, float]:
     return t.page, t.col_x, cy
 
 
+def _has_non_prose_symbol(norms: list[str]) -> bool:
+    return any(not re.fullmatch(r"[A-Za-z]{2,}[.,;:!?]?", n) for n in norms)
+
+
 def cancel_reflow_transpositions(
     opcodes: list[tuple[str, int, int, int, int]],
     old_tokens: list[WordToken],
@@ -577,63 +581,215 @@ def cancel_reflow_transpositions(
     new_norms: list[str],
 ) -> tuple[set[int], set[int], list[list[float | int]]]:
     """
-    Cancel verbatim unchanged passages (>=4 words & >=16 chars within +-2 pages)
-    that shifted across floating figures, tables, or footnotes between deleted and
-    inserted spans so pure layout reflow produces zero false-positive hunks.
+    Cancel verbatim unchanged passages that shifted across floating figures,
+    tables, equations, or columns between deleted and inserted spans so pure layout
+    reflow produces zero false-positive hunks. Runs multi-pass matching to handle
+    crossing/swapped floats, plus a tightly anchored micro-transposition pass for
+    2-3 word figure/table labels and same-page math symbol swaps.
     Also returns sync anchors for transposed blocks.
     """
     del_indices: list[int] = []
     ins_indices: list[int] = []
-    for tag, i1, i2, j1, j2 in opcodes:
-        if tag == "equal":
-            continue
-        del_indices.extend(range(i1, i2))
-        ins_indices.extend(range(j1, j2))
+    tiny_eq_old: set[int] = set()
+    tiny_eq_new: set[int] = set()
+    equal_anchors: list[tuple[int, int]] = []
 
-    if len(del_indices) < 4 or len(ins_indices) < 4:
+    for idx_op, (tag, i1, i2, j1, j2) in enumerate(opcodes):
+        if tag == "equal":
+            span = i2 - i1
+            if span <= 2 and idx_op > 0 and idx_op + 1 < len(opcodes):
+                # Include tiny 1-2 word equal islands flanked by changes so spurious single-digit
+                # or stopword collisions don't fragment transposed blocks.
+                tiny_eq_old.update(range(i1, i2))
+                tiny_eq_new.update(range(j1, j2))
+                del_indices.extend(range(i1, i2))
+                ins_indices.extend(range(j1, j2))
+            else:
+                for off in range(0, span, 8):
+                    equal_anchors.append((i1 + off, j1 + off))
+                if span > 1:
+                    equal_anchors.append((i2 - 1, j2 - 1))
+        else:
+            del_indices.extend(range(i1, i2))
+            ins_indices.extend(range(j1, j2))
+
+    if not del_indices or not ins_indices:
         return set(), set(), []
 
-    del_seq = [old_norms[i] for i in del_indices]
-    ins_seq = [new_norms[j] for j in ins_indices]
+    old_pages_total = old_tokens[-1].page if old_tokens else 1
+    new_pages_total = new_tokens[-1].page if new_tokens else 1
+    long_page_budget = min(8, max(3, abs(new_pages_total - old_pages_total) + 2))
 
     cancelled_old: set[int] = set()
     cancelled_new: set[int] = set()
     transposed_anchors: list[list[float | int]] = []
+    transposed_idx_pairs: list[tuple[int, int]] = []
 
-    sm = difflib.SequenceMatcher(None, del_seq, ins_seq, autojunk=False)
-    for block in sm.get_matching_blocks():
-        if block.size < 4:
-            continue
-        o_span = del_indices[block.a : block.a + block.size]
-        n_span = ins_indices[block.b : block.b + block.size]
-        char_len = sum(len(old_norms[i]) for i in o_span)
-        if char_len < 16:
-            continue
-        run_start = 0
-        for k in range(1, len(o_span) + 1):
-            is_break = (
-                k == len(o_span)
-                or o_span[k] != o_span[k - 1] + 1
-                or n_span[k] != n_span[k - 1] + 1
-            )
-            if is_break:
-                sub_o = o_span[run_start:k]
-                sub_n = n_span[run_start:k]
-                sub_chars = sum(len(old_norms[i]) for i in sub_o)
-                if (
-                    len(sub_o) >= 4
-                    and sub_chars >= 16
-                    and abs(old_tokens[sub_o[0]].page - new_tokens[sub_n[0]].page) <= 2
-                ):
-                    cancelled_old.update(sub_o)
-                    cancelled_new.update(sub_n)
-                    for step in range(0, len(sub_o), 8):
-                        op, ox, oy = _tok_anchor_pt(old_tokens[sub_o[step]])
-                        np, nx, ny = _tok_anchor_pt(new_tokens[sub_n[step]])
-                        transposed_anchors.append([op, ox, oy, np, nx, ny])
-                run_start = k
+    # Pass 1..16: iteratively cancel >=4-word & >=15-char transposed passages
+    for _pass in range(16):
+        rem_del = [i for i in del_indices if i not in cancelled_old]
+        rem_ins = [j for j in ins_indices if j not in cancelled_new]
+        if len(rem_del) < 4 or len(rem_ins) < 4:
+            break
+        del_seq = [old_norms[i] for i in rem_del]
+        ins_seq = [new_norms[j] for j in rem_ins]
+        sm = difflib.SequenceMatcher(None, del_seq, ins_seq, autojunk=False)
+        found_any = False
+        for block in sm.get_matching_blocks():
+            if block.size < 4:
+                continue
+            o_span = rem_del[block.a : block.a + block.size]
+            n_span = rem_ins[block.b : block.b + block.size]
+            if sum(len(old_norms[i]) for i in o_span) < 15:
+                continue
+            run_start = 0
+            for k in range(1, len(o_span) + 1):
+                is_break = (
+                    k == len(o_span)
+                    or o_span[k] != o_span[k - 1] + 1
+                    or n_span[k] != n_span[k - 1] + 1
+                )
+                if is_break:
+                    sub_o = o_span[run_start:k]
+                    sub_n = n_span[run_start:k]
+                    sub_chars = sum(len(old_norms[i]) for i in sub_o)
+                    p_diff = abs(old_tokens[sub_o[0]].page - new_tokens[sub_n[0]].page)
+                    max_p = long_page_budget if (len(sub_o) >= 6 and sub_chars >= 28) else 2
+                    if len(sub_o) >= 4 and sub_chars >= 15 and p_diff <= max_p:
+                        cancelled_old.update(sub_o)
+                        cancelled_new.update(sub_n)
+                        found_any = True
+                        for idx_in_sub in range(len(sub_o)):
+                            transposed_idx_pairs.append((sub_o[idx_in_sub], sub_n[idx_in_sub]))
+                        for step in range(0, len(sub_o), 8):
+                            op, ox, oy = _tok_anchor_pt(old_tokens[sub_o[step]])
+                            np, nx, ny = _tok_anchor_pt(new_tokens[sub_n[step]])
+                            transposed_anchors.append([op, ox, oy, np, nx, ny])
+                    run_start = k
+        if not found_any:
+            break
+
+    # Final pass: cancel 2-3 word micro-transpositions anchored within +-70 tokens of a
+    # confirmed transposed block, non-prose math/symbol fragments within +-25 tokens of a
+    # same-page equal anchor, or 1-token symbol swaps within +-5 tokens on the same page.
+    for _pass in range(4):
+        rem_del = [i for i in del_indices if i not in cancelled_old and i not in tiny_eq_old]
+        rem_ins = [j for j in ins_indices if j not in cancelled_new and j not in tiny_eq_new]
+        if not rem_del or not rem_ins:
+            break
+        del_seq = [old_norms[i] for i in rem_del]
+        ins_seq = [new_norms[j] for j in rem_ins]
+        sm = difflib.SequenceMatcher(None, del_seq, ins_seq, autojunk=False)
+        found_micro = False
+        for block in sm.get_matching_blocks():
+            if block.size < 1:
+                continue
+            o_span = rem_del[block.a : block.a + block.size]
+            n_span = rem_ins[block.b : block.b + block.size]
+            run_start = 0
+            for k in range(1, len(o_span) + 1):
+                is_break = (
+                    k == len(o_span)
+                    or o_span[k] != o_span[k - 1] + 1
+                    or n_span[k] != n_span[k - 1] + 1
+                )
+                if is_break:
+                    sub_o = o_span[run_start:k]
+                    sub_n = n_span[run_start:k]
+                    o0, n0 = sub_o[0], sub_n[0]
+                    if abs(old_tokens[o0].page - new_tokens[n0].page) <= long_page_budget:
+                        if len(sub_o) >= 2:
+                            near_trans = any(
+                                abs(o0 - oa) <= 70 and abs(n0 - na) <= 70
+                                for oa, na in transposed_idx_pairs
+                            )
+                            same_page_math = (
+                                old_tokens[o0].page == new_tokens[n0].page
+                                and _has_non_prose_symbol([old_norms[x] for x in sub_o])
+                                and any(
+                                    abs(o0 - oa) <= 25 and abs(n0 - na) <= 25
+                                    for oa, na in equal_anchors
+                                )
+                            )
+                            if near_trans or same_page_math:
+                                cancelled_old.update(sub_o)
+                                cancelled_new.update(sub_n)
+                                transposed_idx_pairs.append((o0, n0))
+                                found_micro = True
+                        elif len(sub_o) == 1:
+                            tok_norm = old_norms[o0]
+                            is_math_sym = not re.fullmatch(r"[A-Za-z]{2,}[.,;:!?]?", tok_norm)
+                            if (
+                                is_math_sym
+                                and old_tokens[o0].page == new_tokens[n0].page
+                                and any(
+                                    abs(o0 - oa) <= 5 and abs(n0 - na) <= 5
+                                    for oa, na in equal_anchors
+                                )
+                            ):
+                                cancelled_old.update(sub_o)
+                                cancelled_new.update(sub_n)
+                                found_micro = True
+                    run_start = k
+        if not found_micro:
+            break
 
     return cancelled_old, cancelled_new, transposed_anchors
+
+
+def _split_opcodes_around_cancelled(
+    opcodes: list[tuple[str, int, int, int, int]],
+    cancelled_old: set[int],
+    cancelled_new: set[int],
+) -> list[tuple[str, int, int, int, int]]:
+    """Strip cancelled tokens from non-equal opcodes before coalescing so edits across cancelled floats never merge."""
+    effective_ops: list[tuple[str, int, int, int, int]] = []
+    for tag, i1, i2, j1, j2 in opcodes:
+        if tag == "equal":
+            effective_ops.append((tag, i1, i2, j1, j2))
+            continue
+
+        o_runs: list[tuple[int, int]] = []
+        cur_start: int | None = None
+        for k in range(i1, i2):
+            if k not in cancelled_old:
+                if cur_start is None:
+                    cur_start = k
+            elif cur_start is not None:
+                o_runs.append((cur_start, k))
+                cur_start = None
+        if cur_start is not None:
+            o_runs.append((cur_start, i2))
+
+        n_runs: list[tuple[int, int]] = []
+        cur_start = None
+        for k in range(j1, j2):
+            if k not in cancelled_new:
+                if cur_start is None:
+                    cur_start = k
+            elif cur_start is not None:
+                n_runs.append((cur_start, k))
+                cur_start = None
+        if cur_start is not None:
+            n_runs.append((cur_start, j2))
+
+        if not o_runs and not n_runs:
+            effective_ops.append(("equal", i1, i1, j1, j1))
+        elif len(o_runs) <= 1 and len(n_runs) <= 1:
+            oi1, oi2 = o_runs[0] if o_runs else (i1, i1)
+            nj1, nj2 = n_runs[0] if n_runs else (j1, j1)
+            sub_tag = "replace" if (oi1 < oi2 and nj1 < nj2) else ("delete" if oi1 < oi2 else "insert")
+            effective_ops.append((sub_tag, oi1, oi2, nj1, nj2))
+        else:
+            m = max(len(o_runs), len(n_runs))
+            for idx_r in range(m):
+                oi1, oi2 = o_runs[idx_r] if idx_r < len(o_runs) else (i2, i2)
+                nj1, nj2 = n_runs[idx_r] if idx_r < len(n_runs) else (j2, j2)
+                sub_tag = "replace" if (oi1 < oi2 and nj1 < nj2) else ("delete" if oi1 < oi2 else "insert")
+                effective_ops.append((sub_tag, oi1, oi2, nj1, nj2))
+                if idx_r + 1 < m:
+                    effective_ops.append(("equal", oi2, oi2, nj2, nj2))
+    return effective_ops
 
 
 def coalesce_opcodes(
@@ -641,35 +797,34 @@ def coalesce_opcodes(
     old_tokens: list[WordToken],
     new_tokens: list[WordToken],
 ) -> list[tuple[str, int, int, int, int]]:
-    """Merge change opcodes separated only by tiny 1-2 word equal bridges on the same page."""
+    """Merge change opcodes separated only by genuine 1-2 word equal bridges on the same page."""
     merged: list[tuple[str, int, int, int, int]] = []
     i = 0
     n = len(opcodes)
     while i < n:
         tag, i1, i2, j1, j2 = opcodes[i]
         if tag == "equal":
-            merged.append((tag, i1, i2, j1, j2))
+            if i1 < i2 or j1 < j2:
+                merged.append((tag, i1, i2, j1, j2))
             i += 1
             continue
 
         cur_i1, cur_i2, cur_j1, cur_j2 = i1, i2, j1, j2
         while i + 2 < n:
-            mid_tag, mi1, mi2, _mj1, _mj2 = opcodes[i + 1]
-            nxt_tag, _ni1, ni2, _nj1, nj2 = opcodes[i + 2]
-            if mid_tag != "equal" or nxt_tag == "equal":
+            mid_tag, mi1, mi2, mj1, mj2 = opcodes[i + 1]
+            nxt_tag, ni1, ni2, nj1, nj2 = opcodes[i + 2]
+            if mid_tag != "equal" or nxt_tag == "equal" or (mi1 == mi2 and mj1 == mj2):
                 break
             bridge_len = mi2 - mi1
             bridge_chars = sum(len(old_tokens[k].norm) for k in range(mi1, mi2))
             same_old_page = (
-                cur_i1 < len(old_tokens)
-                and ni2 - 1 < len(old_tokens)
-                and ni2 > cur_i1
+                cur_i1 < cur_i2
+                and ni1 < ni2
                 and old_tokens[cur_i1].page == old_tokens[ni2 - 1].page
             )
             same_new_page = (
-                cur_j1 < len(new_tokens)
-                and nj2 - 1 < len(new_tokens)
-                and nj2 > cur_j1
+                cur_j1 < cur_j2
+                and nj1 < nj2
                 and new_tokens[cur_j1].page == new_tokens[nj2 - 1].page
             )
             if bridge_len <= 2 and bridge_chars <= 8 and (same_old_page or same_new_page):
@@ -809,7 +964,8 @@ def compute_semantic_diff(
                 np, nx, ny = _tok_anchor_pt(new_tokens[j1 + off])
                 sync_anchors.append([op, ox, oy, np, nx, ny])
 
-    opcodes = coalesce_opcodes(raw_opcodes, old_tokens, new_tokens)
+    effective_opcodes = _split_opcodes_around_cancelled(raw_opcodes, cancelled_old, cancelled_new)
+    opcodes = coalesce_opcodes(effective_opcodes, old_tokens, new_tokens)
 
     old_boxes_by_page: dict[int, list[dict[str, Any]]] = {}
     new_boxes_by_page: dict[int, list[dict[str, Any]]] = {}
